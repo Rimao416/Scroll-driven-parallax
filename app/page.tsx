@@ -1,579 +1,722 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { motion, useMotionValue, useSpring, type TargetAndTransition } from "framer-motion";
+import {
+  useRef,
+  useEffect,
+  useState,
+} from "react";
+import {
+  motion,
+  useScroll,
+  useTransform,
+  useSpring,
+  useMotionValue,
+  useInView,
+  MotionValue,
+} from "framer-motion";
 
-// ─── Spring configs ────────────────────────────────────────────────────────────
-const SPRING_CURSOR = { damping: 28, stiffness: 280, mass: 0.5 };
-const SPRING_FOLLOWER = { damping: 40, stiffness: 160, mass: 1.2 };
-const SPRING_SCALE = { damping: 20, stiffness: 300, mass: 0.4 };
-
-// ─── Types ─────────────────────────────────────────────────────────────────────
-type CursorVariant = "idle" | "text" | "button" | "link";
-
-interface MagneticButtonProps {
-  children: React.ReactNode;
-  className?: string;
-}
-
-interface MagneticLinkProps {
-  children: React.ReactNode;
-  href?: string;
-  className?: string;
-  style?: React.CSSProperties;
-}
-
-// ─── useMagnet hook ────────────────────────────────────────────────────────────
-function useMagnet(strength = 0.4) {
-  const ref = useRef<HTMLElement>(null);
-  const x = useMotionValue(0);
-  const y = useMotionValue(0);
-  const sx = useSpring(x, SPRING_CURSOR);
-  const sy = useSpring(y, SPRING_CURSOR);
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-
-    const onMove = (e: MouseEvent) => {
-      const rect = el.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      const dx = e.clientX - cx;
-      const dy = e.clientY - cy;
-      x.set(dx * strength);
-      y.set(dy * strength);
-    };
-
-    const onLeave = () => {
-      x.set(0);
-      y.set(0);
-    };
-
-    el.addEventListener("mousemove", onMove);
-    el.addEventListener("mouseleave", onLeave);
-    return () => {
-      el.removeEventListener("mousemove", onMove);
-      el.removeEventListener("mouseleave", onLeave);
-    };
-  }, [strength, x, y]);
-
-  return { ref, sx, sy };
-}
-
-// ─── Cursor state machine ──────────────────────────────────────────────────────
-const CURSOR_VARIANTS: Record<CursorVariant, TargetAndTransition> = {
-  idle: {
-    width: 12,
-    height: 12,
-    borderRadius: "50%",
-    backgroundColor: "#f0ece4",
-    mixBlendMode: "normal",
-    opacity: 1,
-  },
-  text: {
-    width: 3,
-    height: 48,
-    borderRadius: "2px",
-    backgroundColor: "#f0ece4",
-    mixBlendMode: "normal",
-    opacity: 0.9,
-  },
-  button: {
-    width: 72,
-    height: 72,
-    borderRadius: "50%",
-    backgroundColor: "#f0ece4",
-    mixBlendMode: "exclusion",
-    opacity: 1,
-  },
-  link: {
-    width: 48,
-    height: 48,
-    borderRadius: "50%",
-    backgroundColor: "transparent",
-    mixBlendMode: "normal",
-    opacity: 1,
-    border: "1.5px solid rgba(240,236,228,0.6)",
-  },
+// ─── Parallax layer speeds ─────────────────────────────────────────────────────
+const LAYERS = {
+  dust:       0.15,
+  bgText:     0.55,
+  midText:    0.32,
+  fgText:    -0.08,
+  scanlines:  0.0,
+  subtitle:   0.18,
+  badge:      0.42,
 };
 
-// ─── Global cursor context (lightweight pub/sub) ───────────────────────────────
-let _setCursorState: ((state: CursorVariant) => void) | null = null;
-export const setCursorState = (state: CursorVariant) => _setCursorState?.(state);
+// ─── useParallax ───────────────────────────────────────────────────────────────
+function useParallax(
+  scrollY: MotionValue<number>,
+  speed: number,
+  inputRange: [number, number] = [0, 1000]
+) {
+  const raw = useTransform(
+    scrollY,
+    inputRange,
+    [0, -(inputRange[1] - inputRange[0]) * speed]
+  );
+  return useSpring(raw, { damping: 35, stiffness: 180, mass: 0.8 });
+}
 
-// ─── Cursor component ──────────────────────────────────────────────────────────
-function Cursor() {
-  const [variant, setVariant] = useState<CursorVariant>("idle");
-  const [visible, setVisible] = useState(false);
+// ─── useParallaxSection ────────────────────────────────────────────────────────
+function useParallaxSection(
+  ref: React.RefObject<HTMLElement | null>,
+  speed: number = 0.3,
+  outputRange: [number, number] = [-80, 80]
+) {
+  const { scrollYProgress } = useScroll({
+    target: ref,
+    offset: ["start end", "end start"],
+  });
+  const raw = useTransform(
+    scrollYProgress,
+    [0, 1],
+    outputRange.map((v) => (v * speed) / 0.3) as [number, number]
+  );
+  return useSpring(raw, { damping: 30, stiffness: 150, mass: 1 });
+}
 
-  const mouseX = useMotionValue(-100);
-  const mouseY = useMotionValue(-100);
+// ─── Particle types ────────────────────────────────────────────────────────────
+interface ParticleData {
+  id: number;
+  x: number;
+  y: number;
+  size: number;
+  speed: number;
+  opacity: number;
+}
 
-  const cursorX = useSpring(mouseX, SPRING_CURSOR);
-  const cursorY = useSpring(mouseY, SPRING_CURSOR);
-  const followerX = useSpring(mouseX, SPRING_FOLLOWER);
-  const followerY = useSpring(mouseY, SPRING_FOLLOWER);
+// ─── Particle ──────────────────────────────────────────────────────────────────
+function Particle({ p, scrollY }: { p: ParticleData; scrollY: MotionValue<number> }) {
+  const raw     = useTransform(scrollY, [0, 2000], [0, -2000 * p.speed]);
+  const springY = useSpring(raw, { damping: 60, stiffness: 80 });
+  return (
+    <motion.div
+      style={{
+        position: "absolute",
+        left: `${p.x}%`,
+        top: `${p.y}vh`,
+        width: p.size,
+        height: p.size,
+        borderRadius: "50%",
+        background: "#c8bfaa",
+        opacity: p.opacity,
+        y: springY,
+      }}
+    />
+  );
+}
 
-  const scaleX = useSpring(1, SPRING_SCALE);
-  const scaleY = useSpring(1, SPRING_SCALE);
-
-  useEffect(() => {
-    _setCursorState = setVariant;
-
-    const onMove = (e: MouseEvent) => {
-      mouseX.set(e.clientX);
-      mouseY.set(e.clientY);
-      if (!visible) setVisible(true);
-    };
-
-    const onLeave = () => setVisible(false);
-    const onEnter = () => setVisible(true);
-
-    let lastX = 0;
-    let lastY = 0;
-    let lastTime = Date.now();
-
-    const onMoveSquish = (e: MouseEvent) => {
-      const now = Date.now();
-      const dt = now - lastTime || 1;
-      const vx = Math.abs(e.clientX - lastX) / dt;
-      const vy = Math.abs(e.clientY - lastY) / dt;
-      const speed = Math.sqrt(vx * vx + vy * vy);
-
-      const squish = Math.min(speed * 0.8, 0.35);
-      scaleX.set(1 + squish);
-      scaleY.set(1 - squish * 0.5);
-
-      lastX = e.clientX;
-      lastY = e.clientY;
-      lastTime = now;
-    };
-
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mousemove", onMoveSquish);
-    document.documentElement.addEventListener("mouseleave", onLeave);
-    document.documentElement.addEventListener("mouseenter", onEnter);
-
-    return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mousemove", onMoveSquish);
-      document.documentElement.removeEventListener("mouseleave", onLeave);
-      document.documentElement.removeEventListener("mouseenter", onEnter);
-      _setCursorState = null;
-    };
-  }, [visible, mouseX, mouseY, scaleX, scaleY]);
+function DustParticles({ scrollY }: { scrollY: MotionValue<number> }) {
+  const [particles] = useState<ParticleData[]>(() =>
+    Array.from({ length: 40 }, (_, i) => ({
+      id: i,
+      x: Math.random() * 100,
+      y: Math.random() * 300,
+      size: Math.random() * 2 + 0.5,
+      speed: Math.random() * 0.4 + 0.05,
+      opacity: Math.random() * 0.4 + 0.05,
+    }))
+  );
 
   return (
-    <>
-      {/* Follower ring */}
+    <div style={{ position: "absolute", inset: 0, overflow: "hidden", pointerEvents: "none" }}>
+      {particles.map((p) => (
+        <Particle key={p.id} p={p} scrollY={scrollY} />
+      ))}
+    </div>
+  );
+}
+
+// ─── Scanlines overlay ─────────────────────────────────────────────────────────
+function Scanlines() {
+  return (
+    <div style={{
+      position: "fixed",
+      inset: 0,
+      pointerEvents: "none",
+      zIndex: 80,
+      backgroundImage: "repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.08) 2px, rgba(0,0,0,0.08) 4px)",
+      mixBlendMode: "multiply",
+    }} />
+  );
+}
+
+// ─── Scroll progress bar ───────────────────────────────────────────────────────
+function ScrollProgress({ scrollYProgress }: { scrollYProgress: MotionValue<number> }) {
+  const scaleX = useSpring(scrollYProgress, { damping: 30, stiffness: 200 });
+  return (
+    <motion.div
+      style={{
+        position: "fixed",
+        top: 0,
+        left: 0,
+        right: 0,
+        height: 2,
+        background: "linear-gradient(90deg, #c8bfaa, #6b6358)",
+        transformOrigin: "left",
+        scaleX,
+        zIndex: 200,
+      }}
+    />
+  );
+}
+
+// ─── Hero Section ──────────────────────────────────────────────────────────────
+function HeroSection({ scrollY }: { scrollY: MotionValue<number> }) {
+  const bgY    = useParallax(scrollY, LAYERS.bgText,  [0, 800]);
+  const midY   = useParallax(scrollY, LAYERS.midText, [0, 800]);
+  const fgY    = useParallax(scrollY, LAYERS.fgText,  [0, 800]);
+  const subY   = useParallax(scrollY, LAYERS.subtitle,[0, 800]);
+  const badgeY = useParallax(scrollY, LAYERS.badge,   [0, 800]);
+
+  const opacity = useTransform(scrollY, [0, 600], [1, 0]);
+  const scale   = useTransform(scrollY, [0, 700], [1, 0.88]);
+
+  return (
+    <motion.section
+      style={{
+        position: "relative",
+        height: "100vh",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        overflow: "hidden",
+        opacity,
+        scale,
+      }}
+    >
+      <DustParticles scrollY={scrollY} />
+
       <motion.div
         style={{
-          position: "fixed",
-          top: 0,
-          left: 0,
-          x: followerX,
-          y: followerY,
-          translateX: "-50%",
-          translateY: "-50%",
+          position: "absolute",
+          inset: 0,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          y: bgY,
           pointerEvents: "none",
-          zIndex: 9998,
-          opacity: visible ? 1 : 0,
-          transition: "opacity 0.3s",
         }}
       >
-        <motion.div
-          animate={variant === "button" ? { scale: 0 } : { scale: 1 }}
-          transition={{ duration: 0.2 }}
-          style={{
-            width: 36,
-            height: 36,
-            borderRadius: "50%",
-            border: "1px solid rgba(240,236,228,0.25)",
-          }}
-        />
+        <span style={{
+          fontFamily: "'Bebas Neue', sans-serif",
+          fontSize: "clamp(120px, 22vw, 280px)",
+          lineHeight: 1,
+          color: "transparent",
+          WebkitTextStroke: "1px rgba(200,191,170,0.06)",
+          letterSpacing: "-0.02em",
+          userSelect: "none",
+          whiteSpace: "nowrap",
+        }}>
+          PARALLAX
+        </span>
       </motion.div>
 
-      {/* Main cursor */}
       <motion.div
         style={{
-          position: "fixed",
-          top: 0,
-          left: 0,
-          x: cursorX,
-          y: cursorY,
-          translateX: "-50%",
-          translateY: "-50%",
+          position: "absolute",
+          top: "18%",
+          right: "8%",
+          y: midY,
           pointerEvents: "none",
-          zIndex: 9999,
-          scaleX,
-          scaleY,
-          opacity: visible ? 1 : 0,
-          transition: "opacity 0.3s",
         }}
-        animate={CURSOR_VARIANTS[variant]}
-        transition={{ type: "spring", damping: 22, stiffness: 320, mass: 0.4 }}
-      />
-    </>
+      >
+        <span style={{
+          fontFamily: "'DM Mono', monospace",
+          fontSize: "clamp(60px, 8vw, 100px)",
+          color: "rgba(200,191,170,0.07)",
+          letterSpacing: "0.08em",
+          lineHeight: 1,
+        }}>
+          2026
+        </span>
+      </motion.div>
+
+      <motion.div
+        style={{
+          position: "absolute",
+          bottom: "22%",
+          left: "7%",
+          y: badgeY,
+        }}
+      >
+        <div style={{
+          fontFamily: "'DM Mono', monospace",
+          fontSize: 10,
+          letterSpacing: "0.2em",
+          textTransform: "uppercase",
+          color: "rgba(200,191,170,0.4)",
+          border: "1px solid rgba(200,191,170,0.12)",
+          padding: "8px 14px",
+          display: "inline-block",
+        }}>
+          Scroll velocity · Spring physics
+        </div>
+      </motion.div>
+
+      <motion.div
+        style={{
+          position: "relative",
+          zIndex: 10,
+          textAlign: "center",
+          y: fgY,
+        }}
+      >
+        <motion.h1
+          initial={{ opacity: 0, y: 40 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 1.1, ease: [0.16, 1, 0.3, 1] }}
+          style={{
+            fontFamily: "'Bebas Neue', sans-serif",
+            fontSize: "clamp(64px, 12vw, 148px)",
+            lineHeight: 0.9,
+            letterSpacing: "0.02em",
+            color: "#f0ece4",
+          }}
+        >
+          DEPTH<br />
+          <span style={{ color: "rgba(200,191,170,0.3)" }}>IN</span><br />
+          MOTION
+        </motion.h1>
+
+        <motion.p
+          style={{ y: subY }}
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ delay: 0.5, duration: 0.8 }}
+        >
+          <span style={{
+            fontFamily: "'DM Serif Display', serif",
+            fontStyle: "italic",
+            fontSize: "clamp(14px, 1.6vw, 20px)",
+            color: "rgba(200,191,170,0.45)",
+            display: "block",
+            marginTop: 24,
+            letterSpacing: "0.01em",
+          }}>
+            Seven layers. Seven speeds. One scroll axis.
+          </span>
+        </motion.p>
+      </motion.div>
+
+      <motion.div
+        style={{
+          position: "absolute",
+          bottom: "6%",
+          left: "50%",
+          translateX: "-50%",
+        }}
+        animate={{ y: [0, 8, 0] }}
+        transition={{ duration: 2, repeat: Infinity, ease: "easeInOut" }}
+      >
+        <div style={{
+          width: 1,
+          height: 48,
+          background: "linear-gradient(180deg, transparent, rgba(200,191,170,0.4))",
+          margin: "0 auto",
+        }} />
+        <p style={{
+          fontFamily: "'DM Mono', monospace",
+          fontSize: 9,
+          letterSpacing: "0.2em",
+          textTransform: "uppercase",
+          color: "rgba(200,191,170,0.25)",
+          marginTop: 8,
+          textAlign: "center",
+          whiteSpace: "nowrap",
+        }}>
+          Scroll
+        </p>
+      </motion.div>
+    </motion.section>
   );
 }
 
-// ─── MagneticButton ────────────────────────────────────────────────────────────
-function MagneticButton({ children, className = "" }: MagneticButtonProps) {
-  const { ref, sx, sy } = useMagnet(0.35);
+// ─── Parallax Card ─────────────────────────────────────────────────────────────
+interface ParallaxCardProps {
+  title: string;
+  sub: string;
+  index: number;
+  speed: number;
+  description: string;
+  accent?: string; // optional — fixes the missing prop error
+}
+
+function ParallaxCard({ title, sub, index, speed, description, accent }: ParallaxCardProps) {
+  const ref = useRef<HTMLElement>(null);
+  const inView = useInView(ref, { margin: "-15%", once: false });
+
+  const y    = useParallaxSection(ref, speed, [-60, 60]);
+  const imgY = useParallaxSection(ref, speed * 1.6, [-90, 90]);
 
   return (
-    <motion.button
-      ref={ref as React.Ref<HTMLButtonElement>}
-      style={{ x: sx, y: sy }}
-      className={className}
-      onMouseEnter={() => setCursorState("button")}
-      onMouseLeave={() => setCursorState("idle")}
-      whileTap={{ scale: 0.95 }}
+    <motion.article
+      ref={ref}
+      style={{
+        y,
+        border: "1px solid rgba(200,191,170,0.07)",
+        background: "rgba(200,191,170,0.02)",
+        overflow: "hidden",
+        position: "relative",
+      }}
+      initial={{ opacity: 0, y: 40 }}
+      animate={inView ? { opacity: 1, y: 0 } : { opacity: 0, y: 40 }}
+      transition={{ duration: 0.8, delay: index * 0.06, ease: [0.16, 1, 0.3, 1] }}
     >
-      {children}
-    </motion.button>
+      <motion.div style={{ y: imgY }} aria-hidden="true">
+        <span style={{
+          position: "absolute",
+          top: -20,
+          right: 16,
+          fontFamily: "'Bebas Neue', sans-serif",
+          fontSize: 120,
+          lineHeight: 1,
+          color: accent ?? "rgba(200,191,170,0.04)",
+          pointerEvents: "none",
+          userSelect: "none",
+          zIndex: 0,
+        }}>
+          {String(index + 1).padStart(2, "0")}
+        </span>
+      </motion.div>
+
+      <div style={{ padding: "32px 28px", position: "relative", zIndex: 1 }}>
+        <p style={{
+          fontFamily: "'DM Mono', monospace",
+          fontSize: 9,
+          letterSpacing: "0.2em",
+          textTransform: "uppercase",
+          color: "rgba(200,191,170,0.3)",
+          marginBottom: 14,
+        }}>
+          Layer speed · {speed > 0 ? "+" : ""}{speed.toFixed(2)}×
+        </p>
+
+        <h3 style={{
+          fontFamily: "'Bebas Neue', sans-serif",
+          fontSize: "clamp(28px, 3.5vw, 44px)",
+          lineHeight: 1,
+          color: "#f0ece4",
+          letterSpacing: "0.02em",
+          marginBottom: 8,
+        }}>
+          {title}
+        </h3>
+
+        <p style={{
+          fontFamily: "'DM Serif Display', serif",
+          fontStyle: "italic",
+          fontSize: "clamp(13px, 1.3vw, 16px)",
+          color: "rgba(200,191,170,0.4)",
+          lineHeight: 1.7,
+          marginBottom: 20,
+        }}>
+          {sub}
+        </p>
+
+        <p style={{
+          fontFamily: "'DM Mono', monospace",
+          fontSize: 11,
+          lineHeight: 1.8,
+          color: "rgba(200,191,170,0.28)",
+          letterSpacing: "0.02em",
+        }}>
+          {description}
+        </p>
+      </div>
+    </motion.article>
   );
 }
 
-// ─── MagneticLink ──────────────────────────────────────────────────────────────
-function MagneticLink({ children, href = "#", className = "", style }: MagneticLinkProps) {
-  const { ref, sx, sy } = useMagnet(0.25);
+// ─── Horizontal speed ruler ────────────────────────────────────────────────────
+function SpeedRuler({ scrollYProgress }: { scrollYProgress: MotionValue<number> }) {
+  const x = useTransform(scrollYProgress, [0, 1], ["-2%", "-78%"]);
+  const springX = useSpring(x, { damping: 30, stiffness: 120 });
 
   return (
-    <motion.a
-      ref={ref as React.Ref<HTMLAnchorElement>}
-      href={href}
-      style={{ x: sx, y: sy, ...style }}
-      className={className}
-      onMouseEnter={() => setCursorState("link")}
-      onMouseLeave={() => setCursorState("idle")}
-    >
-      {children}
-    </motion.a>
+    <div style={{
+      overflow: "hidden",
+      borderTop: "1px solid rgba(200,191,170,0.06)",
+      borderBottom: "1px solid rgba(200,191,170,0.06)",
+      padding: "18px 0",
+      position: "relative",
+    }}>
+      <motion.div style={{ x: springX, display: "flex", gap: 64, whiteSpace: "nowrap" }}>
+        {Array.from({ length: 8 }).map((_, i) => (
+          <span key={i} style={{
+            fontFamily: "'Bebas Neue', sans-serif",
+            fontSize: "clamp(32px, 5vw, 56px)",
+            letterSpacing: "0.06em",
+            color: i % 2 === 0
+              ? "rgba(200,191,170,0.08)"
+              : "rgba(200,191,170,0.04)",
+          }}>
+            SCROLL-DRIVEN PARALLAX ·
+          </span>
+        ))}
+      </motion.div>
+    </div>
   );
 }
 
-// ─── Demo Page ─────────────────────────────────────────────────────────────────
-export default function MagneticCursorDemo() {
+// ─── Stat counter ──────────────────────────────────────────────────────────────
+interface StatProps {
+  value: string;
+  unit: string;
+  label: string;
+  scrollY: MotionValue<number>;
+  speed: number;
+}
+
+function Stat({ value, unit, label, scrollY, speed }: StatProps) {
+  const y = useParallax(scrollY, speed, [800, 2400]);
+  return (
+    <motion.div style={{ y, textAlign: "center" }}>
+      <div style={{
+        fontFamily: "'Bebas Neue', sans-serif",
+        fontSize: "clamp(48px, 7vw, 88px)",
+        lineHeight: 1,
+        color: "#f0ece4",
+        letterSpacing: "0.02em",
+      }}>
+        {value}
+        <span style={{ fontSize: "0.45em", color: "rgba(200,191,170,0.3)" }}>{unit}</span>
+      </div>
+      <p style={{
+        fontFamily: "'DM Mono', monospace",
+        fontSize: 9,
+        letterSpacing: "0.18em",
+        textTransform: "uppercase",
+        color: "rgba(200,191,170,0.3)",
+        marginTop: 6,
+      }}>{label}</p>
+    </motion.div>
+  );
+}
+
+// ─── Closing full-bleed text section ──────────────────────────────────────────
+function ClosingSection({ scrollY }: { scrollY: MotionValue<number> }) {
+  const ref = useRef<HTMLElement>(null);
+  const { scrollYProgress } = useScroll({ target: ref, offset: ["start end", "end start"] });
+
+  const leftX  = useTransform(scrollYProgress, [0, 1], ["8%", "-6%"]);
+  const rightX = useTransform(scrollYProgress, [0, 1], ["-8%", "6%"]);
+  const opacity = useTransform(scrollYProgress, [0, 0.2, 0.8, 1], [0, 1, 1, 0]);
+
+  const springL = useSpring(leftX,  { damping: 28, stiffness: 100 });
+  const springR = useSpring(rightX, { damping: 28, stiffness: 100 });
+
+  return (
+    <motion.section
+      ref={ref}
+      style={{
+        padding: "160px 0",
+        overflow: "hidden",
+        opacity,
+        borderTop: "1px solid rgba(200,191,170,0.06)",
+      }}
+    >
+      <motion.div style={{ x: springL }}>
+        <p style={{
+          fontFamily: "'Bebas Neue', sans-serif",
+          fontSize: "clamp(56px, 10vw, 128px)",
+          lineHeight: 0.9,
+          color: "#f0ece4",
+          letterSpacing: "0.01em",
+          whiteSpace: "nowrap",
+          paddingLeft: "6vw",
+        }}>
+          SPRING PHYSICS
+        </p>
+      </motion.div>
+
+      <motion.div style={{ x: springR }}>
+        <p style={{
+          fontFamily: "'Bebas Neue', sans-serif",
+          fontSize: "clamp(56px, 10vw, 128px)",
+          lineHeight: 0.9,
+          color: "transparent",
+          WebkitTextStroke: "1px rgba(200,191,170,0.25)",
+          letterSpacing: "0.01em",
+          whiteSpace: "nowrap",
+          textAlign: "right",
+          paddingRight: "6vw",
+        }}>
+          NOT KEYFRAMES
+        </p>
+      </motion.div>
+    </motion.section>
+  );
+}
+
+// ─── Card data type ────────────────────────────────────────────────────────────
+interface CardData {
+  title: string;
+  sub: string;
+  description: string;
+  speed: number;
+  accent?: string;
+}
+
+// ─── Main ──────────────────────────────────────────────────────────────────────
+const CARDS: CardData[] = [
+  {
+    title: "Background Drift",
+    sub: "The furthest layer. Barely perceptible, creates atmosphere.",
+    description: "Speed 0.55 — covers the most distance per scroll unit. Used for ghost typography and ambient texture. Feels miles behind the content.",
+    speed: 0.55,
+  },
+  {
+    title: "Mid Plane",
+    sub: "Secondary content. Floats with purpose.",
+    description: "Speed 0.32 — a comfortable middle distance. Used for supporting visuals, year stamps, and decorative type. Anchors the composition.",
+    speed: 0.32,
+  },
+  {
+    title: "Counter Scroll",
+    sub: "Moves against the direction of travel.",
+    description: "Speed -0.08 — a subtle negative value creates mild resistance. The element appears to push back against gravity. Disorienting in the best way.",
+    speed: -0.08,
+  },
+  {
+    title: "Particle Field",
+    sub: "Stochastic depth. Each particle has its own speed.",
+    description: "40 particles with randomized speeds between 0.05–0.45. No two follow the same path. Produces organic depth without a 3D engine.",
+    speed: 0.22,
+  },
+  {
+    title: "Spring Damping",
+    sub: "Physics-based lag, not CSS transitions.",
+    description: "All transforms pipe through useSpring with damping: 35, stiffness: 180. The cursor leads; the layer follows. That delay is depth.",
+    speed: 0.38,
+  },
+  {
+    title: "Section Scope",
+    sub: "Per-section scroll progress, not global.",
+    description: "Each section uses useScroll with target + offset. Progress is [0→1] for that element only. Decoupled, composable, zero coupling between sections.",
+    speed: 0.15,
+  },
+];
+
+export default function ScrollParallax() {
+  const { scrollY, scrollYProgress } = useScroll();
+
   return (
     <>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Serif+Display:ital@0;1&family=DM+Mono:wght@300;400&display=swap');
-
         *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-
+        html { scroll-behavior: auto; }
         body {
-          cursor: none !important;
-          background: #0c0b09;
+          background: #080706;
           color: #f0ece4;
-          font-family: 'DM Serif Display', serif;
           -webkit-font-smoothing: antialiased;
           overflow-x: hidden;
         }
-
-        * { cursor: none !important; }
-
-        .label {
-          font-family: 'DM Mono', monospace;
-          font-size: 10px;
-          letter-spacing: 0.18em;
-          text-transform: uppercase;
-          color: rgba(240,236,228,0.35);
-        }
-
-        .nav-link {
-          font-family: 'DM Mono', monospace;
-          font-size: 11px;
-          letter-spacing: 0.12em;
-          text-transform: uppercase;
-          color: rgba(240,236,228,0.55);
-          text-decoration: none;
-          display: inline-block;
-          transition: color 0.3s;
-        }
-
-        .nav-link:hover { color: #f0ece4; }
-
-        .divider {
-          width: 100%;
-          height: 1px;
-          background: rgba(240,236,228,0.08);
-        }
-
-        .cta-btn {
-          background: transparent;
-          border: 1px solid rgba(240,236,228,0.2);
-          color: #0c0b09;
-          font-family: 'DM Mono', monospace;
-          font-size: 11px;
-          letter-spacing: 0.14em;
-          text-transform: uppercase;
-          padding: 18px 40px;
-          background: #f0ece4;
-          position: relative;
-          overflow: hidden;
-          transition: background 0.4s, color 0.4s;
-        }
-
-        .cta-btn:hover {
-          background: transparent;
-          color: #f0ece4;
-          border-color: rgba(240,236,228,0.5);
-        }
-
-        .ghost-btn {
-          background: transparent;
-          border: 1px solid rgba(240,236,228,0.15);
-          color: #f0ece4;
-          font-family: 'DM Mono', monospace;
-          font-size: 11px;
-          letter-spacing: 0.14em;
-          text-transform: uppercase;
-          padding: 18px 40px;
-          transition: border-color 0.4s;
-        }
-
-        .ghost-btn:hover {
-          border-color: rgba(240,236,228,0.5);
-        }
-
-        .grain {
-          position: fixed;
-          inset: -50%;
-          width: 200%;
-          height: 200%;
-          background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 512 512' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)' opacity='1'/%3E%3C/svg%3E");
-          opacity: 0.035;
-          pointer-events: none;
-          z-index: 9000;
-          animation: grainShift 0.4s steps(1) infinite;
-        }
-
-        @keyframes grainShift {
-          0%   { transform: translate(0, 0); }
-          25%  { transform: translate(-3%, 4%); }
-          50%  { transform: translate(5%, -2%); }
-          75%  { transform: translate(-4%, -5%); }
-          100% { transform: translate(3%, 2%); }
-        }
-
-        .hero-headline {
-          font-family: 'Bebas Neue', sans-serif;
-          font-size: clamp(72px, 12vw, 160px);
-          line-height: 0.92;
-          letter-spacing: -0.01em;
-          color: #f0ece4;
-        }
-
-        .hero-sub {
-          font-family: 'DM Serif Display', serif;
-          font-style: italic;
-          font-size: clamp(18px, 2.5vw, 26px);
-          color: rgba(240,236,228,0.45);
-          line-height: 1.5;
-        }
-
-        .card {
-          border: 1px solid rgba(240,236,228,0.07);
-          padding: 32px;
-          position: relative;
-          overflow: hidden;
-          background: rgba(240,236,228,0.02);
-          transition: border-color 0.4s, background 0.4s;
-        }
-
-        .card:hover {
-          border-color: rgba(240,236,228,0.15);
-          background: rgba(240,236,228,0.04);
-        }
-
-        .card-num {
-          font-family: 'Bebas Neue', sans-serif;
-          font-size: 80px;
-          line-height: 1;
-          color: rgba(240,236,228,0.06);
-          position: absolute;
-          top: 16px;
-          right: 24px;
-        }
-
-        .card-title {
-          font-family: 'DM Serif Display', serif;
-          font-size: 22px;
-          margin-bottom: 12px;
-        }
-
-        .card-body {
-          font-family: 'DM Mono', monospace;
-          font-size: 12px;
-          line-height: 1.8;
-          color: rgba(240,236,228,0.4);
-        }
+        ::selection { background: #f0ece4; color: #080706; }
       `}</style>
 
-      {/* Grain overlay */}
-      <div className="grain" />
+      <Scanlines />
+      <ScrollProgress scrollYProgress={scrollYProgress} />
 
-      {/* Custom cursor */}
-      <Cursor />
-
-      {/* ── Layout ── */}
-      <div style={{ minHeight: "100vh", display: "flex", flexDirection: "column" }}>
-
-        {/* Nav */}
-        <nav style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          padding: "28px 48px",
-          borderBottom: "1px solid rgba(240,236,228,0.06)",
+      <nav style={{
+        position: "fixed",
+        top: 0,
+        left: 0,
+        right: 0,
+        zIndex: 100,
+        display: "flex",
+        justifyContent: "space-between",
+        alignItems: "center",
+        padding: "20px 40px",
+        background: "linear-gradient(180deg, rgba(8,7,6,0.9) 0%, transparent 100%)",
+      }}>
+        <span style={{
+          fontFamily: "'Bebas Neue', sans-serif",
+          fontSize: 20,
+          letterSpacing: "0.08em",
+          color: "#f0ece4",
         }}>
-          <MagneticLink href="#" style={{ display: "inline-block" }}>
-            <span style={{
-              fontFamily: "'Bebas Neue', sans-serif",
-              fontSize: "22px",
-              letterSpacing: "0.06em",
-              color: "#f0ece4",
-              textDecoration: "none",
-            }}>OMARI</span>
-          </MagneticLink>
+          PARALLAX
+        </span>
+        <span style={{
+          fontFamily: "'DM Mono', monospace",
+          fontSize: 9,
+          letterSpacing: "0.18em",
+          textTransform: "uppercase",
+          color: "rgba(200,191,170,0.3)",
+        }}>
+          Framer Motion · useScroll · useTransform
+        </span>
+      </nav>
 
-          <div style={{ display: "flex", gap: "40px", alignItems: "center" }}>
-            {["Work", "Process", "About", "Contact"].map((item) => (
-              <MagneticLink key={item} href="#" className="nav-link">
-                {item}
-              </MagneticLink>
-            ))}
-          </div>
+      <HeroSection scrollY={scrollY} />
 
-          <MagneticButton className="ghost-btn">
-            Available
-          </MagneticButton>
-        </nav>
+      <SpeedRuler scrollYProgress={scrollYProgress} />
 
-        {/* Hero */}
-        <motion.section
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ duration: 1, ease: [0.16, 1, 0.3, 1] }}
-          style={{
-            flex: 1,
-            padding: "80px 48px 60px",
-            display: "grid",
-            gridTemplateColumns: "1fr 1fr",
-            gap: "80px",
-            alignItems: "end",
-          }}
-        >
-          <div>
-            <motion.p
-              className="label"
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 0.2, duration: 0.7, ease: [0.16, 1, 0.3, 1] }}
-              style={{ marginBottom: "24px" }}
-            >
-              Selected work — 2024–2025
-            </motion.p>
+      <section style={{
+        display: "grid",
+        gridTemplateColumns: "repeat(4, 1fr)",
+        gap: 1,
+        background: "rgba(200,191,170,0.05)",
+        padding: "80px 40px",
+      }}>
+        {[
+          { value: "7",  unit: "×",   label: "Distinct layers",  speed: 0.12 },
+          { value: "40", unit: "",     label: "Dust particles",   speed: -0.05 },
+          { value: "0",  unit: "ms",   label: "JS layout cost",   speed: 0.20 },
+          { value: "60", unit: "fps",  label: "Spring target",    speed: 0.08 },
+        ].map((s, i) => (
+          <Stat key={i} {...s} scrollY={scrollY} />
+        ))}
+      </section>
 
-            <motion.h1
-              className="hero-headline"
-              initial={{ opacity: 0, y: 40 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 0.35, duration: 0.9, ease: [0.16, 1, 0.3, 1] }}
-            >
-              CRAFT<br />
-              <span style={{ color: "rgba(240,236,228,0.2)" }}>OVER</span><br />
-              NOISE
-            </motion.h1>
-          </div>
+      <section style={{ padding: "100px 40px" }}>
+        <div style={{ marginBottom: 64 }}>
+          <p style={{
+            fontFamily: "'DM Mono', monospace",
+            fontSize: 9,
+            letterSpacing: "0.2em",
+            textTransform: "uppercase",
+            color: "rgba(200,191,170,0.3)",
+            marginBottom: 16,
+          }}>
+            Technique breakdown
+          </p>
+          <h2 style={{
+            fontFamily: "'Bebas Neue', sans-serif",
+            fontSize: "clamp(40px, 6vw, 72px)",
+            lineHeight: 0.95,
+            letterSpacing: "0.01em",
+            color: "#f0ece4",
+          }}>
+            SIX LAYERS<br />
+            <span style={{ color: "rgba(200,191,170,0.2)" }}>DISSECTED</span>
+          </h2>
+        </div>
 
-          <motion.div
-            initial={{ opacity: 0, x: 30 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ delay: 0.55, duration: 0.9, ease: [0.16, 1, 0.3, 1] }}
-            style={{ paddingBottom: "8px" }}
-          >
-            <p
-              className="hero-sub"
-              onMouseEnter={() => setCursorState("text")}
-              onMouseLeave={() => setCursorState("idle")}
-            >
-              Senior frontend engineer building interfaces where physics, typography,
-              and interaction design converge into something worth remembering.
-            </p>
-
-            <div style={{ display: "flex", gap: "16px", marginTop: "48px" }}>
-              <MagneticButton className="cta-btn">
-                View work
-              </MagneticButton>
-              <MagneticButton className="ghost-btn">
-                Read process
-              </MagneticButton>
-            </div>
-          </motion.div>
-        </motion.section>
-
-        <div className="divider" />
-
-        {/* Cards */}
-        <motion.section
-          initial={{ opacity: 0, y: 30 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.8, duration: 0.9, ease: [0.16, 1, 0.3, 1] }}
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(3, 1fr)",
-            gap: "1px",
-            background: "rgba(240,236,228,0.06)",
-          }}
-        >
-          {[
-            {
-              num: "01",
-              title: "Spring Physics",
-              body: "Magnetic pull computed per frame with configurable damping, stiffness and mass. Every element has its own personality.",
-            },
-            {
-              num: "02",
-              title: "Cursor Morphing",
-              body: "State machine with four distinct modes: idle dot, text caret, button exclusion blend, link ring. Context-aware.",
-            },
-            {
-              num: "03",
-              title: "Velocity Squish",
-              body: "Cursor deforms along the direction of movement. Faster swipes produce more squish. Organic, not mechanical.",
-            },
-          ].map((card) => (
-            <motion.div
-              key={card.num}
-              className="card"
-              onMouseEnter={() => setCursorState("link")}
-              onMouseLeave={() => setCursorState("idle")}
-              whileHover={{ y: -4 }}
-              transition={{ type: "spring", damping: 20, stiffness: 260 }}
-            >
-              <span className="card-num">{card.num}</span>
-              <p className="label" style={{ marginBottom: "16px" }}>Technique</p>
-              <h3 className="card-title">{card.title}</h3>
-              <p className="card-body">{card.body}</p>
-            </motion.div>
+        <div style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(3, 1fr)",
+          gap: 1,
+          background: "rgba(200,191,170,0.04)",
+        }}>
+          {CARDS.map((card, i) => (
+            <ParallaxCard key={i} {...card} index={i} />
           ))}
-        </motion.section>
+        </div>
+      </section>
 
-        {/* Footer */}
-        <footer style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          padding: "24px 48px",
-          borderTop: "1px solid rgba(240,236,228,0.06)",
+      <ClosingSection scrollY={scrollY} />
+
+      <footer style={{
+        display: "flex",
+        justifyContent: "space-between",
+        padding: "24px 40px",
+        borderTop: "1px solid rgba(200,191,170,0.06)",
+      }}>
+        <span style={{
+          fontFamily: "'DM Mono', monospace",
+          fontSize: 9,
+          letterSpacing: "0.16em",
+          textTransform: "uppercase",
+          color: "rgba(200,191,170,0.2)",
         }}>
-          <span className="label">Framer Motion · Next.js · Tailwind</span>
-          <span className="label">Move cursor over elements</span>
-        </footer>
-      </div>
+          useScroll · useTransform · useSpring
+        </span>
+        <span style={{
+          fontFamily: "'DM Mono', monospace",
+          fontSize: 9,
+          letterSpacing: "0.16em",
+          textTransform: "uppercase",
+          color: "rgba(200,191,170,0.2)",
+        }}>
+          Zero repaints · GPU composited
+        </span>
+      </footer>
     </>
   );
 }

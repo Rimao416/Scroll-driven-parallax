@@ -1,193 +1,145 @@
-# Magnetic Cursor
+# ScrollParallax
 
-A production-grade custom cursor system built with Framer Motion. Four contextual states, spring physics, velocity-based squish, and a trailing ring — all composable via hooks and wrapper components.
-
----
-
-## Preview
-
-> Move cursor over text, buttons, and links to see the state transitions.  
-> Fast mouse sweeps deform the cursor along the direction of movement.
+A Next.js / React component showcasing multi-layer scroll-driven parallax with spring physics, built entirely on **Framer Motion** — no custom scroll listeners, no `requestAnimationFrame`, no layout repaints.
 
 ---
 
 ## Stack
 
-- **Next.js** (App Router, `"use client"`)
-- **Framer Motion** v11+
-- **Tailwind CSS** (utility classes only)
-
----
-
-## Features
-
-| Feature | Detail |
+| Tool | Role |
 |---|---|
-| 4-state machine | `idle` · `text` · `button` · `link` |
-| Spring physics | Configurable `damping`, `stiffness`, `mass` per layer |
-| Velocity squish | Cursor deforms on fast movement, recovers on spring |
-| Trailing ring | Second layer with intentional lag for depth |
-| Blend mode | `mix-blend-mode: exclusion` on button hover |
-| `useMagnet` hook | Reusable attraction logic for any element |
-
----
-
-## Installation
-
-```bash
-npm install framer-motion
-```
-
-No other dependencies. Drop `MagneticCursor.jsx` into your components directory.
-
----
-
-## Usage
-
-### 1. Mount the cursor once at layout level
-
-```tsx
-// app/layout.tsx
-import { Cursor } from "@/components/MagneticCursor";
-
-export default function RootLayout({ children }) {
-  return (
-    <html>
-      <body>
-        <Cursor />
-        {children}
-      </body>
-    </html>
-  );
-}
-```
-
-### 2. Wrap interactive elements
-
-```tsx
-import { MagneticButton, MagneticLink } from "@/components/MagneticCursor";
-
-// Button with exclusion blend + strong magnetic pull
-<MagneticButton className="your-styles">
-  Get in touch
-</MagneticButton>
-
-// Link with ring cursor + gentle pull
-<MagneticLink href="/work">
-  View work
-</MagneticLink>
-```
-
-### 3. Set cursor state manually on any element
-
-```tsx
-import { setCursorState } from "@/components/MagneticCursor";
-
-<p
-  onMouseEnter={() => setCursorState("text")}
-  onMouseLeave={() => setCursorState("idle")}
->
-  Long-form paragraph content
-</p>
-```
-
----
-
-## Cursor States
-
-```
-idle    →  12px filled dot
-text    →  3×48px vertical bar (caret)
-button  →  72px disc, mix-blend-mode: exclusion
-link    →  48px hollow ring, 1.5px border
-```
-
-All transitions are spring-animated. Duration and easing are governed by physics, not keyframes.
-
----
-
-## Spring Configuration
-
-```ts
-// Tune these at the top of the file
-const SPRING_CURSOR   = { damping: 28, stiffness: 280, mass: 0.5 };  // main dot
-const SPRING_FOLLOWER = { damping: 40, stiffness: 160, mass: 1.2 };  // trailing ring
-const SPRING_SCALE    = { damping: 20, stiffness: 300, mass: 0.4 };  // squish
-```
-
-Lower `stiffness` → more lag. Higher `damping` → less oscillation.
-
----
-
-## `useMagnet` hook
-
-Extracts magnetic behavior for use on any element:
-
-```ts
-const { ref, sx, sy } = useMagnet(strength);
-
-// strength: 0 (no pull) → 1 (full offset)
-// sx, sy: spring-animated MotionValues, pass directly to motion.*
-```
-
-```tsx
-function CustomMagneticCard() {
-  const { ref, sx, sy } = useMagnet(0.2);
-
-  return (
-    <motion.div
-      ref={ref}
-      style={{ x: sx, y: sy }}
-      onMouseEnter={() => setCursorState("link")}
-      onMouseLeave={() => setCursorState("idle")}
-    >
-      Card content
-    </motion.div>
-  );
-}
-```
+| Next.js (App Router) | Framework (`"use client"`) |
+| Framer Motion | `useScroll`, `useTransform`, `useSpring` |
+| TypeScript | Fully typed (no implicit `any`) |
+| Google Fonts | Bebas Neue · DM Serif Display · DM Mono |
 
 ---
 
 ## Architecture
 
+### Layer system
+
+Seven named parallax layers, each with its own speed multiplier:
+
+```ts
+const LAYERS = {
+  dust:      0.15,   // particle field
+  bgText:    0.55,   // ghost typography — fastest
+  midText:   0.32,   // year stamp
+  fgText:   -0.08,   // counter-scroll headline
+  scanlines:  0.0,   // locked (no parallax)
+  subtitle:  0.18,
+  badge:     0.42,
+};
 ```
-MagneticCursor.jsx
-│
-├── Cursor               Global overlay, mounts once
-│   ├── main dot         Spring-tracked, morphs per state
-│   └── follower ring    Slower spring, disappears on button
-│
-├── useMagnet(strength)  Hook — computes offset from element center
-├── MagneticButton       useMagnet + "button" cursor state
-├── MagneticLink         useMagnet + "link" cursor state
-└── setCursorState()     Lightweight pub/sub, no context needed
+
+- **Positive speed** → element drifts upward as you scroll down (floats away)
+- **Negative speed** → element resists scroll (counter-parallax)
+- **Zero** → locked to viewport (e.g. scanlines overlay)
+
+### Two parallax hooks
+
+```ts
+// Global — driven by window scroll position
+useParallax(scrollY, speed, inputRange)
+
+// Per-section — driven by that element's scroll progress [0 → 1]
+useParallaxSection(ref, speed, outputRange)
 ```
+
+All `useTransform` values are piped through `useSpring` before being applied, giving every layer a physics-based lag instead of instant tracking.
+
+### Particle field
+
+40 dust particles, each with individually randomised position, size, opacity and speed. Each particle is its own component so React hooks are never called inside a loop. Randomisation runs inside `useState(() => ...)` to avoid SSR hydration mismatches.
 
 ---
 
-## Performance Notes
+## Components
 
-- `useMotionValue` + `useSpring` — zero re-renders on mouse move
-- `pointer-events: none` on cursor layers — no interference with DOM events
-- Global `_setCursorState` ref avoids React context overhead
-- Velocity tracking runs in the event handler, not in a render cycle
+| Component | Description |
+|---|---|
+| `HeroSection` | Full-viewport hero with 5 independent parallax layers + fade/scale on scroll-out |
+| `DustParticles` | 40-particle ambient field, each with independent spring |
+| `Particle` | Single particle — isolated so hooks are legal |
+| `Scanlines` | Fixed CRT scanline overlay, `mix-blend-mode: multiply` |
+| `ScrollProgress` | Thin spring-animated progress bar fixed to top of viewport |
+| `SpeedRuler` | Horizontal ticker driven by global `scrollYProgress` |
+| `ParallaxCard` | Card with per-section parallax + background number counter-layer |
+| `Stat` | Large number stat with individual parallax offset |
+| `ClosingSection` | Horizontal split text with opposing X directions on scroll |
 
 ---
 
-## Hiding the native cursor
+## TypeScript
 
-The component injects `cursor: none` on `body` and `*` via a `<style>` tag. If you prefer to handle this at the CSS level:
+All props are explicitly typed — no implicit `any`. Key interfaces:
 
-```css
-/* globals.css */
-*, *::before, *::after {
-  cursor: none !important;
+```ts
+interface ParticleData { id, x, y, size, speed, opacity }
+interface ParallaxCardProps { title, sub, index, speed, description, accent? }
+interface StatProps { value, unit, label, scrollY: MotionValue<number>, speed }
+interface CardData { title, sub, description, speed, accent? }
+```
+
+`MotionValue<number>` from `framer-motion` is used for all scroll value props.
+
+---
+
+## Performance
+
+- All transforms run on the **compositor thread** (GPU) — `transform: translateY/X` only
+- Zero JS layout cost — no `getBoundingClientRect`, no scroll event listeners
+- `useSpring` replaces CSS `transition` for physics-accurate easing
+- `useInView` (with margin) triggers card animations slightly before they enter the viewport
+
+---
+
+## Setup
+
+```bash
+npm install framer-motion
+```
+
+Add to your Next.js page (must be a Client Component):
+
+```tsx
+import ScrollParallax from "@/components/ScrollParallax";
+
+export default function Page() {
+  return <ScrollParallax />;
 }
 ```
 
+Google Fonts are loaded via `<style>` tag inside the component — no `next/font` required, though migrating to it is recommended for production.
+
 ---
 
-## License
+## Customisation
 
-MIT
+**Change layer speeds** — edit the `LAYERS` constant at the top of the file.
+
+**Add/remove cards** — edit the `CARDS` array. Each entry accepts:
+
+```ts
+{
+  title: string;
+  sub: string;
+  description: string;
+  speed: number;   // parallax speed for that card's section
+  accent?: string; // optional CSS color for the background number
+}
+```
+
+**Tune spring feel** — find the `useSpring` calls and adjust:
+- `damping` ↑ → less oscillation, snappier stop
+- `stiffness` ↑ → faster response to scroll
+- `mass` ↑ → heavier, slower momentum
+
+---
+
+## File
+
+```
+ScrollParallax.tsx   ← single self-contained component
+```
